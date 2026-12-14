@@ -1,0 +1,563 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Atari 2600 TIA 模擬 Atari 2600 TIA</title>
+<style>
+:root{--bg:#14100c;--card:#221a12;--line:#4a3826;--fg:#f2e6d5;--mut:#b8a58c;--acc:#e88b2e;--acc2:#7ec850;--mono:ui-monospace,Menlo,Consolas,monospace}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"PingFang TC","Microsoft JhengHei",sans-serif;line-height:1.55}
+header{padding:20px 16px 4px;max-width:1080px;margin:auto}h1{margin:0;font-size:clamp(22px,5vw,34px)}h1 .en{color:var(--acc)}
+.sub{color:var(--mut);max-width:800px}main{max-width:1080px;margin:auto;padding:12px 16px 28px;display:grid;gap:14px}
+@media(min-width:900px){main{grid-template-columns:1.2fr .8fr}.wide{grid-column:1/-1}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px}h2{margin:0 0 8px;font-size:17px}
+button,select{background:#322416;color:var(--fg);border:1px solid var(--line);border-radius:9px;padding:8px 13px;font-size:14px;cursor:pointer}
+button:hover{border-color:var(--acc)}button.primary{background:var(--acc);color:#241300;border-color:var(--acc);font-weight:700}
+button[aria-pressed=true]{background:var(--acc);color:#241300;font-weight:700}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.mut{color:var(--mut);font-size:13px}
+label{font-size:13px;color:var(--mut);display:block}input[type=range]{width:100%;accent-color:var(--acc)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
+canvas#screen{width:100%;max-width:640px;aspect-ratio:160/192;image-rendering:pixelated;background:#000;border:2px solid var(--line);border-radius:8px;display:block;margin:auto}
+pre{background:#0d0906;border:1px solid var(--line);border-radius:10px;padding:10px;overflow:auto;font-family:var(--mono);font-size:12.5px}
+.sprite{display:grid;grid-template-columns:repeat(8,26px);gap:2px}
+.sprite button{aspect-ratio:1;padding:0;border-radius:4px;background:#171008}
+.sprite button.on{background:var(--acc)}
+.coll{display:flex;flex-wrap:wrap;gap:6px}.coll span{font-family:var(--mono);font-size:12px;border:1px solid var(--line);border-radius:7px;padding:3px 8px;color:var(--mut)}
+.coll span.hit{background:#c0392b;color:#fff;border-color:#c0392b}
+table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid var(--line);padding:5px 6px;text-align:left}td{font-family:var(--mono)}
+footer{max-width:1080px;margin:auto;padding:0 16px 28px;color:var(--mut);font-size:12.5px}
+code{font-family:var(--mono)}
+</style>
+</head>
+<body>
+<header>
+<h1>Atari 2600 TIA 模擬 <span class="en">Atari 2600 TIA</span></h1>
+<p class="sub">Television Interface Adaptor 沒有畫面緩衝（framebuffer）：CPU 必須在電子束掃過的同時逐掃描線改寫暫存器——「與電子束競速」（racing the beam）。本頁核心以 color clock 為單位推進電子束，每個像素都由當下的 playfield／玩家／飛彈／球暫存器即時合成；示範 kernel 會在掃描線中途寫入暫存器，做出非對稱 playfield 與彩虹漸層。</p>
+</header>
+<main>
+<section class="card">
+<h2>畫面（160×192 可見像素）</h2>
+<canvas id="screen" width="160" height="192" aria-label="TIA 輸出畫面"></canvas>
+<div class="row">
+<label>Kernel <select id="kernel">
+<option value="rainbow">彩虹 + 非對稱 Playfield</option>
+<option value="maze">迷宮 Maze（反射 PF）</option>
+<option value="sprites">彈跳精靈 + HMOVE</option>
+<option value="score">計分板 Score mode</option>
+<option value="playground">自由實驗 Playground</option>
+</select></label>
+<button id="playBtn" class="primary">暫停 Pause</button>
+<button id="stepFrame">單幀 Step frame</button>
+<span class="mut" id="beamInfo">frame 0</span>
+</div>
+<p class="mut">NTSC 時序：一幀 262 條掃描線（3 VSYNC + 37 VBLANK + 192 可見 + 30 overscan），每線 228 color clocks = 76 CPU cycles，其中 68 clocks 為水平消隱（HBLANK），可見 160 像素。寫 WSYNC 會讓 CPU 停等到下一條掃描線。</p>
+</section>
+
+<section class="card">
+<h2>物件控制（Playground / 即時暫存器）</h2>
+<div class="grid">
+<label>玩家0 X <span id="p0xVal">40</span><input type="range" id="p0x" min="0" max="152" value="40"></label>
+<label>玩家1 X <span id="p1xVal">100</span><input type="range" id="p1x" min="0" max="152" value="100"></label>
+<label>背景色 COLUBK <span id="bkVal">$84</span><input type="range" id="colubk" min="0" max="127" value="66"></label>
+<label>玩家0 色 COLUP0 <span id="p0cVal">$1C</span><input type="range" id="colup0" min="0" max="127" value="14"></label>
+<label>Playfield 色 COLUPF <span id="pfcVal">$C8</span><input type="range" id="colupf" min="0" max="127" value="100"></label>
+<label>玩家0 份數/寬度 NUSIZ0
+<select id="nusiz0" style="width:100%">
+<option value="0">1 份</option><option value="1">2 份（間隔16）</option>
+<option value="2">2 份（間隔32）</option><option value="3">3 份（間隔16）</option>
+<option value="4">2 份（間隔64）</option><option value="5">雙倍寬</option>
+<option value="6">3 份（間隔32）</option><option value="7">四倍寬</option>
+</select></label>
+</div>
+<div class="row">
+<button id="reflectBtn" aria-pressed="true">PF 反射 Reflect</button>
+<button id="priorityBtn" aria-pressed="false">PF 優先 Priority</button>
+<button id="scoreBtn" aria-pressed="false">計分模式 Score</button>
+<button id="refp0Btn" aria-pressed="false">玩家0 鏡像 REFP0</button>
+</div>
+<h2>玩家0 圖形 GRP0（點格子編輯）</h2>
+<div class="sprite" id="spriteGrid" aria-label="GRP0 編輯器"></div>
+<p class="mut">GRP0 只有 8 位元寬——這就是 2600 精靈的全部。垂直解析度靠 kernel 每條掃描線換一列圖形。</p>
+<h2>碰撞暫存器 Collisions</h2>
+<div class="coll" id="collisions"></div>
+</section>
+
+<section class="card wide">
+<h2>暫存器地圖 Register map（寫入）</h2>
+<pre id="regDump">—</pre>
+<table>
+<tr><th>位址</th><th>名稱</th><th>作用</th></tr>
+<tr><td>$00 / $01</td><td>VSYNC / VBLANK</td><td>垂直同步與消隱</td></tr>
+<tr><td>$02</td><td>WSYNC</td><td>觸發式：CPU 停等到掃描線結束</td></tr>
+<tr><td>$04 / $05</td><td>NUSIZ0 / NUSIZ1</td><td>玩家份數（1–3）、間隔、雙/四倍寬；飛彈大小</td></tr>
+<tr><td>$06–$09</td><td>COLUP0/1, COLUPF, COLUBK</td><td>顏色：高 4 位元色相、低 3 位元亮度</td></tr>
+<tr><td>$0A</td><td>CTRLPF</td><td>PF 反射 / 計分模式 / PF 優先 / 球大小</td></tr>
+<tr><td>$0D–$0F</td><td>PF0 / PF1 / PF2</td><td>20 位元 playfield（每位元 4 像素寬），右半反射或重複</td></tr>
+<tr><td>$10–$14</td><td>RESP0/1, RESM0/1, RESBL</td><td>觸發式定位：物件放到電子束目前位置</td></tr>
+<tr><td>$1B–$1F</td><td>GRP0/1, ENAM0/1, ENABL</td><td>玩家圖形與飛彈/球啟用</td></tr>
+<tr><td>$20–$24 / $2A</td><td>HMP0…HMBL / HMOVE</td><td>水平微調：高 4 位元有號位移，HMOVE 觸發套用</td></tr>
+<tr><td>$00–$07（讀）</td><td>CXM0P…CXPPMM</td><td>碰撞鎖存，CXCLR（$2C）清除</td></tr>
+</table>
+<p class="mut">優先順序（預設）：P0 &gt; M0 &gt; P1 &gt; M1 &gt; PF = BL &gt; BK。CTRLPF bit2 可讓 PF/BL 蓋過玩家。計分模式下左半 PF 用 COLUP0、右半用 COLUP1。</p>
+</section>
+</main>
+<footer>免責聲明：本網站為非營利教育用途之模擬教學工具，與 Atari 無關；Atari 2600 與 TIA 為其各自權利人之商標。NTSC 調色盤為近似值；HMOVE「梳子」消隱、VDEL 與音訊通道（AUDC/AUDF/AUDV 僅保存暫存器值）為簡化模型，kernel 為原創示範程式。</footer>
+
+<script>
+'use strict';
+/* ================= TIA core ================= */
+var TIMING={linesPerFrame:262,vsyncLines:3,vblankLines:37,visibleLines:192,overscanLines:30,
+  clocksPerLine:228,hblankClocks:68,visiblePixels:160,cpuCyclesPerLine:76};
+var REG={VSYNC:0x00,VBLANK:0x01,WSYNC:0x02,RSYNC:0x03,NUSIZ0:0x04,NUSIZ1:0x05,
+  COLUP0:0x06,COLUP1:0x07,COLUPF:0x08,COLUBK:0x09,CTRLPF:0x0A,REFP0:0x0B,REFP1:0x0C,
+  PF0:0x0D,PF1:0x0E,PF2:0x0F,RESP0:0x10,RESP1:0x11,RESM0:0x12,RESM1:0x13,RESBL:0x14,
+  AUDC0:0x15,AUDC1:0x16,AUDF0:0x17,AUDF1:0x18,AUDV0:0x19,AUDV1:0x1A,
+  GRP0:0x1B,GRP1:0x1C,ENAM0:0x1D,ENAM1:0x1E,ENABL:0x1F,
+  HMP0:0x20,HMP1:0x21,HMM0:0x22,HMM1:0x23,HMBL:0x24,
+  VDELP0:0x25,VDELP1:0x26,VDELBL:0x27,RESMP0:0x28,RESMP1:0x29,
+  HMOVE:0x2A,HMCLR:0x2B,CXCLR:0x2C};
+// NTSC palette approximation: 16 hues x 8 luminances (color reg bits 7-4 hue, 3-1 lum)
+function colorToRGB(v){
+  v&=0xFE;
+  var hue=(v>>4)&0x0F, lum=(v>>1)&0x07;
+  var l=0.04+lum*(0.92/7);
+  if(hue===0){var g=Math.round(l*255);return [g,g,g];}
+  // NTSC hue wheel starting near gold/yellow, rotating through spectrum
+  var h=((45-(hue-1)*24)%360+360)%360; // gold->red->purple->blue->green->yellow
+  var s=0.72, c=(1-Math.abs(2*l-1))*s, x=c*(1-Math.abs((h/60)%2-1)), m=l-c/2, r,gg,b;
+  if(h<60){r=c;gg=x;b=0;}else if(h<120){r=x;gg=c;b=0;}else if(h<180){r=0;gg=c;b=x;}
+  else if(h<240){r=0;gg=x;b=c;}else if(h<300){r=x;gg=0;b=c;}else{r=c;gg=0;b=x;}
+  return [Math.round((r+m)*255),Math.round((gg+m)*255),Math.round((b+m)*255)];
+}
+function signedNibble(v){var n=(v>>4)&0x0F;return n>=8?n-16:n;}
+// NUSIZ: copies offsets & player pixel width & missile size
+var NUSIZ_TABLE=[
+  {copies:[0],width:1},{copies:[0,16],width:1},{copies:[0,32],width:1},
+  {copies:[0,16,32],width:1},{copies:[0,64],width:1},{copies:[0],width:2},
+  {copies:[0,32,64],width:1},{copies:[0],width:4}];
+function TIA(){
+  this.regs=new Uint8Array(0x2D);
+  this.clock=0;          // color clock within line 0..227
+  this.line=0;           // scanline 0..261
+  this.frame=0;
+  this.wsync=false;
+  this.hmoveBlank=0;     // clocks of HMOVE comb blanking remaining
+  this.px=[0,0];         // player x (visible pixel coords)
+  this.mx=[0,0];         // missile x
+  this.blx=0;            // ball x
+  this.grp=[0,0];        // active graphics
+  this.grpDelayed=[0,0]; // VDEL shadow
+  this.enablDelayed=0;
+  this.collisions=0;     // bitmask, see COLL
+  this.resetPositions();
+}
+var COLL={M0P1:1,M0P0:2,M1P0:4,M1P1:8,P0PF:16,P0BL:32,P1PF:64,P1BL:128,
+  M0PF:256,M0BL:512,M1PF:1024,M1BL:2048,BLPF:4096,P0P1:8192,M0M1:16384};
+TIA.prototype.resetPositions=function(){this.px=[3,3];this.mx=[3,3];this.blx=3;};
+TIA.prototype.beamX=function(){return this.clock-TIMING.hblankClocks;}; // visible pixel or negative in HBLANK
+TIA.prototype.writeReg=function(addr,val){
+  addr&=0x3F; val&=0xFF;
+  if(addr<this.regs.length)this.regs[addr]=val;
+  var bx=Math.max(0,Math.min(159,this.beamX()));
+  switch(addr){
+    case REG.WSYNC: this.wsync=true; break;
+    case REG.RSYNC: this.clock=0; break;
+    case REG.RESP0: this.px[0]=bx; break;
+    case REG.RESP1: this.px[1]=bx; break;
+    case REG.RESM0: this.mx[0]=bx; break;
+    case REG.RESM1: this.mx[1]=bx; break;
+    case REG.RESBL: this.blx=bx; break;
+    case REG.GRP0:
+      if(this.regs[REG.VDELP0]&1)this.grpDelayed[0]=val; else this.grp[0]=val;
+      if(this.regs[REG.VDELP1]&1)this.grp[1]=this.grpDelayed[1]; // GRP0 write releases delayed GRP1
+      break;
+    case REG.GRP1:
+      if(this.regs[REG.VDELP1]&1)this.grpDelayed[1]=val; else this.grp[1]=val;
+      if(this.regs[REG.VDELP0]&1)this.grp[0]=this.grpDelayed[0];
+      if(this.regs[REG.VDELBL]&1)this.regs[REG.ENABL]=this.enablDelayed;
+      break;
+    case REG.ENABL:
+      if(this.regs[REG.VDELBL]&1)this.enablDelayed=val; else this.regs[REG.ENABL]=val;
+      break;
+    case REG.RESMP0: if(val&2)this.mx[0]=(this.px[0]+4)&0xFF; break;
+    case REG.RESMP1: if(val&2)this.mx[1]=(this.px[1]+4)&0xFF; break;
+    case REG.HMOVE: {
+      // HM value is subtracted: $F0 (-1) moves right 1, $10 (+1) moves left 1
+      this.px[0]=(this.px[0]-signedNibble(this.regs[REG.HMP0]))&0xFF;
+      this.px[1]=(this.px[1]-signedNibble(this.regs[REG.HMP1]))&0xFF;
+      this.mx[0]=(this.mx[0]-signedNibble(this.regs[REG.HMM0]))&0xFF;
+      this.mx[1]=(this.mx[1]-signedNibble(this.regs[REG.HMM1]))&0xFF;
+      this.blx=(this.blx-signedNibble(this.regs[REG.HMBL]))&0xFF;
+      this.hmoveBlank=8;
+      break; }
+    case REG.HMCLR:
+      this.regs[REG.HMP0]=this.regs[REG.HMP1]=this.regs[REG.HMM0]=this.regs[REG.HMM1]=this.regs[REG.HMBL]=0;
+      break;
+    case REG.CXCLR: this.collisions=0; break;
+  }
+};
+TIA.prototype.readReg=function(addr){ // collision registers $00-$07, bit7/bit6
+  var c=this.collisions;
+  switch(addr&0x0F){
+    case 0x00:return ((c&COLL.M0P1)?0x80:0)|((c&COLL.M0P0)?0x40:0);
+    case 0x01:return ((c&COLL.M1P0)?0x80:0)|((c&COLL.M1P1)?0x40:0);
+    case 0x02:return ((c&COLL.P0PF)?0x80:0)|((c&COLL.P0BL)?0x40:0);
+    case 0x03:return ((c&COLL.P1PF)?0x80:0)|((c&COLL.P1BL)?0x40:0);
+    case 0x04:return ((c&COLL.M0PF)?0x80:0)|((c&COLL.M0BL)?0x40:0);
+    case 0x05:return ((c&COLL.M1PF)?0x80:0)|((c&COLL.M1BL)?0x40:0);
+    case 0x06:return (c&COLL.BLPF)?0x80:0;
+    case 0x07:return ((c&COLL.P0P1)?0x80:0)|((c&COLL.M0M1)?0x40:0);
+    default:return 0;
+  }
+};
+// playfield bit for visible pixel x (0..159): 20 bits, each 4 clocks wide
+TIA.prototype.pfBitAt=function(x){
+  var cell=Math.floor(x/4); // 0..39
+  var idx;
+  if(cell<20)idx=cell;
+  else idx=(this.regs[REG.CTRLPF]&1)?(39-cell):(cell-20); // reflect or repeat
+  if(idx<4)return (this.regs[REG.PF0]>>(4+idx))&1;        // PF0 bits 4..7
+  if(idx<12)return (this.regs[REG.PF1]>>(11-idx))&1;      // PF1 bits 7..0
+  return (this.regs[REG.PF2]>>(idx-12))&1;                // PF2 bits 0..7
+};
+TIA.prototype.playerPixelAt=function(p,x){
+  var nusiz=NUSIZ_TABLE[this.regs[p===0?REG.NUSIZ0:REG.NUSIZ1]&7];
+  var grp=this.grp[p], reflect=this.regs[p===0?REG.REFP0:REG.REFP1]&8;
+  for(var i=0;i<nusiz.copies.length;i++){
+    var rel=x-((this.px[p]+nusiz.copies[i])&0xFF);
+    if(rel<0||rel>=8*nusiz.width)continue;
+    var bit=Math.floor(rel/nusiz.width);
+    if(reflect)bit=7-bit;
+    if((grp>>(7-bit))&1)return true;
+  }
+  return false;
+};
+TIA.prototype.missilePixelAt=function(p,x){
+  if(!(this.regs[p===0?REG.ENAM0:REG.ENAM1]&2))return false;
+  if(this.regs[p===0?REG.RESMP0:REG.RESMP1]&2)return false; // locked to player: hidden
+  var size=1<<((this.regs[p===0?REG.NUSIZ0:REG.NUSIZ1]>>4)&3);
+  var copies=NUSIZ_TABLE[this.regs[p===0?REG.NUSIZ0:REG.NUSIZ1]&7].copies;
+  for(var i=0;i<copies.length;i++){
+    var rel=x-((this.mx[p]+copies[i])&0xFF);
+    if(rel>=0&&rel<size)return true;
+  }
+  return false;
+};
+TIA.prototype.ballPixelAt=function(x){
+  if(!(this.regs[REG.ENABL]&2))return false;
+  var size=1<<((this.regs[REG.CTRLPF]>>4)&3);
+  var rel=x-this.blx;
+  return rel>=0&&rel<size;
+};
+// compose one pixel from current registers; also latch collisions. Returns color register value.
+TIA.prototype.pixelAt=function(x){
+  if(this.regs[REG.VBLANK]&2)return 0;
+  var p0=this.playerPixelAt(0,x),p1=this.playerPixelAt(1,x);
+  var m0=this.missilePixelAt(0,x),m1=this.missilePixelAt(1,x);
+  var pf=this.pfBitAt(x)===1, bl=this.ballPixelAt(x);
+  var c=0;
+  if(m0&&p1)c|=COLL.M0P1; if(m0&&p0)c|=COLL.M0P0;
+  if(m1&&p0)c|=COLL.M1P0; if(m1&&p1)c|=COLL.M1P1;
+  if(p0&&pf)c|=COLL.P0PF; if(p0&&bl)c|=COLL.P0BL;
+  if(p1&&pf)c|=COLL.P1PF; if(p1&&bl)c|=COLL.P1BL;
+  if(m0&&pf)c|=COLL.M0PF; if(m0&&bl)c|=COLL.M0BL;
+  if(m1&&pf)c|=COLL.M1PF; if(m1&&bl)c|=COLL.M1BL;
+  if(bl&&pf)c|=COLL.BLPF; if(p0&&p1)c|=COLL.P0P1; if(m0&&m1)c|=COLL.M0M1;
+  this.collisions|=c;
+  var ctrl=this.regs[REG.CTRLPF];
+  var pfColor=(ctrl&2)?this.regs[x<80?REG.COLUP0:REG.COLUP1]:this.regs[REG.COLUPF];
+  var order=(ctrl&4)
+    ?[['pf',pf,pfColor],['bl',bl,this.regs[REG.COLUPF]],['p0',p0,this.regs[REG.COLUP0]],
+      ['m0',m0,this.regs[REG.COLUP0]],['p1',p1,this.regs[REG.COLUP1]],['m1',m1,this.regs[REG.COLUP1]]]
+    :[['p0',p0,this.regs[REG.COLUP0]],['m0',m0,this.regs[REG.COLUP0]],
+      ['p1',p1,this.regs[REG.COLUP1]],['m1',m1,this.regs[REG.COLUP1]],
+      ['pf',pf,pfColor],['bl',bl,this.regs[REG.COLUPF]]];
+  for(var i=0;i<order.length;i++)if(order[i][1])return order[i][2]&0xFE;
+  return this.regs[REG.COLUBK]&0xFE;
+};
+// advance beam one color clock; returns pixel color when in visible area, else -1
+TIA.prototype.stepClock=function(){
+  var out=-1, x=this.beamX();
+  var visibleLine=this.line>=TIMING.vsyncLines+TIMING.vblankLines&&
+    this.line<TIMING.vsyncLines+TIMING.vblankLines+TIMING.visibleLines;
+  if(visibleLine&&x>=0&&x<160){
+    out=(this.hmoveBlank>0&&x<8)?0:this.pixelAt(x);
+  }
+  if(this.hmoveBlank>0&&x>=0)this.hmoveBlank--;
+  this.clock++;
+  if(this.clock>=TIMING.clocksPerLine){
+    this.clock=0; this.wsync=false; this.line++;
+    if(this.line>=TIMING.linesPerFrame){this.line=0;this.frame++;}
+  }
+  return out;
+};
+TIA.prototype.setPlayerX=function(p,x){ // position via strobe timing: beam at x, write RESP
+  this.clock=TIMING.hblankClocks+x;
+  this.writeReg(p===0?REG.RESP0:REG.RESP1,0);
+};
+TIA.prototype.setMissileX=function(p,x){this.clock=TIMING.hblankClocks+x;this.writeReg(p===0?REG.RESM0:REG.RESM1,0);};
+TIA.prototype.setBallX=function(x){this.clock=TIMING.hblankClocks+x;this.writeReg(REG.RESBL,0);};
+
+/* ================= Demo kernels =================
+   A kernel = {setup(tia,frame), line(tia,y,frame) -> [[clock,addr,val],...]}
+   Writes are applied as the beam passes that color clock: racing the beam. */
+var SPRITE_A=[0x3C,0x7E,0xDB,0xFF,0xFF,0x7E,0x3C,0x18]; // invader-ish (original)
+var SPRITE_B=[0x18,0x3C,0x7E,0xDB,0xFF,0x24,0x66,0x00];
+var KERNELS={
+rainbow:{
+  name:'彩虹 + 非對稱 Playfield',
+  setup:function(t,f){
+    t.writeReg(REG.CTRLPF,0x00); // repeat (kernel rewrites right half mid-line)
+    t.writeReg(REG.COLUPF,0x0E); t.writeReg(REG.COLUP0,0x1C); t.writeReg(REG.COLUP1,0x9A);
+    t.writeReg(REG.NUSIZ0,0); t.writeReg(REG.NUSIZ1,0);
+    t.setPlayerX(0,30+Math.round(20*Math.sin(f/25)));
+    t.setPlayerX(1,110+Math.round(20*Math.cos(f/31)));
+    t.writeReg(REG.ENAM0,0);t.writeReg(REG.ENAM1,0);t.writeReg(REG.ENABL,2);
+    t.setBallX(76+Math.round(30*Math.sin(f/17)));
+  },
+  line:function(t,y,f){
+    var writes=[];
+    // rainbow background: hue rotates with scanline
+    writes.push([0,REG.COLUBK,(((y+f)%16)<<4)|0x06]);
+    // asymmetric playfield: left half written in HBLANK, right half at clock 150
+    var wall=(y%24<3)?0xFF:0x00;
+    writes.push([4,REG.PF0,wall?0xF0:0x00]);
+    writes.push([8,REG.PF1,(y%48<24)?0x81:0x18]);
+    writes.push([12,REG.PF2,wall]);
+    writes.push([150,REG.PF0,0x00]);
+    writes.push([154,REG.PF1,(y%48<24)?0x18:0x81]);
+    writes.push([158,REG.PF2,wall?0x00:0xFF]);
+    // players: 16-line tall sprites around y=80
+    var r0=y-80, r1=y-110;
+    writes.push([16,REG.GRP0,(r0>=0&&r0<16)?SPRITE_A[r0>>1]:0]);
+    writes.push([20,REG.GRP1,(r1>=0&&r1<16)?SPRITE_B[r1>>1]:0]);
+    writes.push([24,REG.ENABL,(y>40&&y<48)?2:0]);
+    return writes;
+  }},
+maze:{
+  name:'迷宮 Maze（反射 PF）',
+  setup:function(t,f){
+    t.writeReg(REG.CTRLPF,0x01); // reflect
+    t.writeReg(REG.COLUBK,0x00); t.writeReg(REG.COLUPF,0x84);
+    t.writeReg(REG.COLUP0,0x1E); t.writeReg(REG.COLUP1,0x56);
+    t.writeReg(REG.NUSIZ0,0);t.writeReg(REG.NUSIZ1,5);
+    t.setPlayerX(0,20+((f*1)%110));
+    t.setPlayerX(1,120);
+    t.writeReg(REG.ENAM0,0);t.writeReg(REG.ENAM1,0);t.writeReg(REG.ENABL,0);
+  },
+  line:function(t,y,f){
+    var row=Math.floor(y/16), writes=[];
+    var pattern=[0xFF,0x81,0xBD,0x81,0xA5,0x99,0x81,0xFF,0x81,0xBD,0x81,0xFF][row%12];
+    var edge=(y%16===0)?0xFF:pattern;
+    writes.push([4,REG.PF0,0xF0]);
+    writes.push([8,REG.PF1,edge]);
+    writes.push([12,REG.PF2,edge]);
+    var r=y-(32+(row%3)*40);
+    writes.push([16,REG.GRP0,(r>=0&&r<16)?SPRITE_A[r>>1]:0]);
+    var r1=y-140;
+    writes.push([20,REG.GRP1,(r1>=0&&r1<16)?SPRITE_B[r1>>1]:0]);
+    return writes;
+  }},
+sprites:{
+  name:'彈跳精靈 + HMOVE',
+  setup:function(t,f){
+    t.writeReg(REG.CTRLPF,0x21); // reflect, ball size 4
+    t.writeReg(REG.COLUBK,0x92); t.writeReg(REG.COLUPF,0x28);
+    t.writeReg(REG.COLUP0,0x46); t.writeReg(REG.COLUP1,0xC8);
+    t.writeReg(REG.NUSIZ0,3);   // 3 copies
+    t.writeReg(REG.NUSIZ1,0x20); // missile size 4
+    t.setPlayerX(0,10+Math.abs(((f*2)%220)-110));
+    t.setPlayerX(1,130-Math.abs(((f*3)%200)-100));
+    t.setMissileX(1,60+Math.round(40*Math.sin(f/9)));
+    t.setBallX(78);
+    t.writeReg(REG.ENAM1,2);t.writeReg(REG.ENABL,2);t.writeReg(REG.ENAM0,0);
+    // fine motion demo: nudge ball right 1px every other frame via HMOVE
+    t.writeReg(REG.HMBL,(f%2)?0xF0:0x10);
+    t.clock=0; t.writeReg(REG.HMOVE,0);
+  },
+  line:function(t,y,f){
+    var writes=[];
+    writes.push([4,REG.PF0,y>176?0xF0:0x00]);
+    writes.push([8,REG.PF1,y>176?0xFF:0x00]);
+    writes.push([12,REG.PF2,y>176?0xFF:0x00]);
+    var bounce=60+Math.round(40*Math.abs(Math.sin(f/20)));
+    var r=y-bounce, r1=y-(150-bounce);
+    writes.push([16,REG.GRP0,(r>=0&&r<16)?SPRITE_A[r>>1]:0]);
+    writes.push([20,REG.GRP1,(r1>=0&&r1<16)?SPRITE_B[r1>>1]:0]);
+    writes.push([24,REG.ENAM1,(y>20&&y<170)?2:0]);
+    writes.push([28,REG.ENABL,(y>90&&y<98)?2:0]);
+    return writes;
+  }},
+score:{
+  name:'計分板 Score mode',
+  setup:function(t,f){
+    t.writeReg(REG.CTRLPF,0x03); // reflect + score mode
+    t.writeReg(REG.COLUBK,0x00); t.writeReg(REG.COLUP0,0x1C); t.writeReg(REG.COLUP1,0x9A);
+    t.writeReg(REG.COLUPF,0x0E);
+    t.writeReg(REG.NUSIZ0,5);t.writeReg(REG.NUSIZ1,5); // double width digits
+    t.setPlayerX(0,24);t.setPlayerX(1,118);
+    t.writeReg(REG.ENAM0,0);t.writeReg(REG.ENAM1,0);t.writeReg(REG.ENABL,0);
+  },
+  line:function(t,y,f){
+    var writes=[];
+    var border=(y<4||y>187);
+    writes.push([4,REG.PF0,border?0xF0:0x00]);
+    writes.push([8,REG.PF1,border?0xFF:0x00]);
+    writes.push([12,REG.PF2,border?0xFF:0x00]);
+    // score bar in PF, colored by COLUP0 left / COLUP1 right in score mode
+    if(y>=20&&y<36){writes.push([8,REG.PF1,0xFF]);writes.push([12,REG.PF2,0xFF]);writes.push([4,REG.PF0,0xF0]);}
+    var digit=[0x7C,0xC6,0xCE,0xD6,0xE6,0xC6,0x7C,0x00];
+    var r=y-80;
+    writes.push([16,REG.GRP0,(r>=0&&r<32)?digit[r>>2]:0]);
+    writes.push([20,REG.GRP1,(r>=0&&r<32)?digit[7-(r>>2)]:0]);
+    return writes;
+  }},
+playground:{
+  name:'自由實驗 Playground',
+  setup:function(t,f){ /* registers driven by UI controls */ },
+  line:function(t,y,f){
+    var writes=[];
+    var r=y-88;
+    writes.push([16,REG.GRP0,(r>=0&&r<32)?window.__spriteRows[r>>2]:0]);
+    writes.push([20,REG.GRP1,(r>=0&&r<32)?SPRITE_B[(r>>2)%8]:0]);
+    return writes;
+  }}
+};
+window.__spriteRows=SPRITE_A.slice();
+// Run one full frame with a kernel; returns visible pixels (color regs) 160x192.
+function renderFrame(tia,kernel,frame){
+  tia.writeReg(REG.CXCLR,0);
+  tia.line=0;tia.clock=0;
+  kernel.setup(tia,frame);
+  var pixels=new Uint8Array(160*192);
+  for(var line=0;line<TIMING.linesPerFrame;line++){
+    tia.line=line; tia.clock=0;
+    tia.writeReg(REG.VSYNC,line<TIMING.vsyncLines?2:0);
+    tia.writeReg(REG.VBLANK,(line<TIMING.vsyncLines+TIMING.vblankLines||
+      line>=TIMING.vsyncLines+TIMING.vblankLines+TIMING.visibleLines)?2:0);
+    var vy=line-TIMING.vsyncLines-TIMING.vblankLines;
+    var writes=(vy>=0&&vy<192)?kernel.line(tia,vy,frame):[];
+    writes.sort(function(a,b){return a[0]-b[0];});
+    var wi=0;
+    for(var clock=0;clock<TIMING.clocksPerLine;clock++){
+      while(wi<writes.length&&writes[wi][0]<=clock){
+        tia.clock=clock; tia.writeReg(writes[wi][1],writes[wi][2]); wi++;
+      }
+      tia.clock=clock;
+      var px=tia.stepClock();
+      // stepClock advanced clock/line; restore loop counters
+      tia.clock=clock; tia.line=line;
+      if(px>=0&&vy>=0&&vy<192){
+        var x=clock-TIMING.hblankClocks;
+        if(x>=0&&x<160)pixels[vy*160+x]=px;
+      }
+    }
+  }
+  tia.frame++;
+  return {width:160,height:192,pixels:pixels,collisions:tia.collisions};
+}
+
+/* ================= UI ================= */
+var tia=new TIA(), curKernel='rainbow', playing=true, frameNo=0, rafId=null;
+function $(id){return document.getElementById(id);}
+function hex(v){return '$'+(v&0xFF).toString(16).toUpperCase().padStart(2,'0');}
+function applyPlayground(){
+  if(curKernel!=='playground')return;
+  tia.writeReg(REG.COLUBK,parseInt($('colubk').value,10)<<1);
+  tia.writeReg(REG.COLUP0,parseInt($('colup0').value,10)<<1);
+  tia.writeReg(REG.COLUP1,0x9A);
+  tia.writeReg(REG.COLUPF,parseInt($('colupf').value,10)<<1);
+  tia.writeReg(REG.NUSIZ0,parseInt($('nusiz0').value,10));
+  tia.writeReg(REG.NUSIZ1,0);
+  var ctrl=0;
+  if($('reflectBtn').getAttribute('aria-pressed')==='true')ctrl|=1;
+  if($('scoreBtn').getAttribute('aria-pressed')==='true')ctrl|=2;
+  if($('priorityBtn').getAttribute('aria-pressed')==='true')ctrl|=4;
+  tia.writeReg(REG.CTRLPF,ctrl);
+  tia.writeReg(REG.REFP0,$('refp0Btn').getAttribute('aria-pressed')==='true'?8:0);
+  tia.writeReg(REG.PF0,0xF0);tia.writeReg(REG.PF1,0x81);tia.writeReg(REG.PF2,0x3C);
+  tia.setPlayerX(0,parseInt($('p0x').value,10));
+  tia.setPlayerX(1,parseInt($('p1x').value,10));
+  tia.writeReg(REG.ENAM0,0);tia.writeReg(REG.ENAM1,0);tia.writeReg(REG.ENABL,0);
+}
+function drawFrame(){
+  applyPlayground();
+  var res=renderFrame(tia,KERNELS[curKernel],frameNo);
+  var cv=$('screen'),ctx=null;
+  try{ctx=cv&&cv.getContext?cv.getContext('2d'):null;}catch(e){}
+  if(ctx&&ctx.createImageData){
+    var img=ctx.createImageData(160,192);
+    for(var i=0;i<res.pixels.length;i++){
+      var rgb=colorToRGB(res.pixels[i]);
+      img.data[i*4]=rgb[0];img.data[i*4+1]=rgb[1];img.data[i*4+2]=rgb[2];img.data[i*4+3]=255;
+    }
+    ctx.putImageData(img,0,0);
+  }
+  $('beamInfo').textContent='frame '+frameNo+' · kernel: '+KERNELS[curKernel].name+
+    ' · P0 x='+tia.px[0]+' P1 x='+tia.px[1];
+  var names=Object.keys(COLL);
+  $('collisions').innerHTML=names.map(function(n){
+    return '<span class="'+((res.collisions&COLL[n])?'hit':'')+'">'+n+'</span>';}).join('');
+  dumpRegs();
+  frameNo++;
+  return res;
+}
+function dumpRegs(){
+  var lines=[];
+  var names={0:'VSYNC',1:'VBLANK',4:'NUSIZ0',5:'NUSIZ1',6:'COLUP0',7:'COLUP1',8:'COLUPF',9:'COLUBK',
+    10:'CTRLPF',11:'REFP0',12:'REFP1',13:'PF0',14:'PF1',15:'PF2',27:'GRP0',28:'GRP1',
+    29:'ENAM0',30:'ENAM1',31:'ENABL',32:'HMP0',33:'HMP1',36:'HMBL'};
+  Object.keys(names).forEach(function(a){
+    lines.push('$'+parseInt(a,10).toString(16).toUpperCase().padStart(2,'0')+' '+names[a].padEnd(7)+' = '+hex(tia.regs[a]));
+  });
+  $('regDump').textContent=lines.join('   ·   ');
+}
+function loop(){
+  if(!playing)return;
+  drawFrame();
+  rafId=(typeof requestAnimationFrame==='function')?requestAnimationFrame(loop):setTimeout(loop,16);
+}
+$('kernel').addEventListener('change',function(){curKernel=this.value;frameNo=0;drawFrame();});
+$('playBtn').addEventListener('click',function(){
+  playing=!playing;this.textContent=playing?'暫停 Pause':'播放 Play';
+  if(playing)loop();else if(rafId&&typeof cancelAnimationFrame==='function')cancelAnimationFrame(rafId);
+});
+$('stepFrame').addEventListener('click',function(){playing=false;$('playBtn').textContent='播放 Play';drawFrame();});
+[['p0x','p0xVal',function(v){return v;}],['p1x','p1xVal',function(v){return v;}],
+ ['colubk','bkVal',function(v){return hex(v<<1);}],['colup0','p0cVal',function(v){return hex(v<<1);}],
+ ['colupf','pfcVal',function(v){return hex(v<<1);}]].forEach(function(t){
+  $(t[0]).addEventListener('input',function(){$(t[1]).textContent=t[2](parseInt(this.value,10));
+    if(curKernel!=='playground'){curKernel='playground';$('kernel').value='playground';}
+    if(!playing)drawFrame();});
+});
+$('nusiz0').addEventListener('change',function(){if(!playing)drawFrame();});
+['reflectBtn','priorityBtn','scoreBtn','refp0Btn'].forEach(function(id){
+  $(id).addEventListener('click',function(){
+    this.setAttribute('aria-pressed',this.getAttribute('aria-pressed')==='true'?'false':'true');
+    if(curKernel!=='playground'){curKernel='playground';$('kernel').value='playground';}
+    if(!playing)drawFrame();});
+});
+// sprite editor: 8 rows x 8 cols
+(function buildSprite(){
+  var wrap=$('spriteGrid');
+  for(var r=0;r<8;r++)for(var c=0;c<8;c++)(function(row,col){
+    var b=document.createElement('button');
+    b.setAttribute('aria-label','sprite row '+row+' col '+col);
+    if((window.__spriteRows[row]>>(7-col))&1)b.className='on';
+    b.addEventListener('click',function(){
+      window.__spriteRows[row]^=(1<<(7-col));
+      b.classList.toggle('on');
+      if(!playing)drawFrame();
+    });
+    wrap.appendChild(b);
+  })(r,c);
+})();
+drawFrame();
+if(typeof requestAnimationFrame==='function')loop();
+
+window.__app={TIA:TIA,tia:tia,REG:REG,COLL:COLL,TIMING:TIMING,KERNELS:KERNELS,
+  colorToRGB:colorToRGB,renderFrame:renderFrame,signedNibble:signedNibble,
+  NUSIZ_TABLE:NUSIZ_TABLE,drawFrame:drawFrame};
+</script>
+</body>
+</html>
